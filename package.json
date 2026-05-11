@@ -1,0 +1,17 @@
+{
+  "name": "songpa-tennis-auto",
+  "version": "1.0.0",
+  "description": "Songpa Tennis Reservation Auto-Script",
+  "main": "index.js",
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "playwright": "^1.42.0",
+    "playwright-extra": "^4.3.6",
+    "puppeteer-extra-plugin-stealth": "^2.11.2",
+    "tesseract.js": "^7.0.0"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "state": "node scripts/show-state.js"
+  }
+}
