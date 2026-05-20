@@ -26,9 +26,15 @@ const _sch_sym = `${_target.getFullYear()}-${String(_target.getMonth() + 1).padS
 // TEST_MODE: 수동 테스트 — 즉시 실행 + 선호 필터 완화 + 1건 캡. 안전장치로 DRY_RUN이 강제 true로 덮임.
 // CANCEL_HUNT: 실전 취소 사냥 루프(hunt.js가 세팅) — 즉시 실행 + 선호 필터/캡은 실전 기본값 유지 + 실제 결제.
 // MANUAL_CART: 수동 카트 추가 — 선호 필터 우회 + KEEP_CART 자동 + 결제는 차단(사용자 수동). 안전한 카트 담기.
+// TARGET_SLOT: 'DD-HH' 형식. 캘린더의 정확한 슬롯 1건을 직접 타겟팅 — 스코어/PREFERRED_HOURS/CATEGORY_CAPS/WEEKLY_TARGET 모두 우회.
+//   예: TARGET_SLOT='6-14' → 다음달 6일 14시 슬롯 시도. CANCEL_HUNT와 조합해 즉시 실행 + 실결제.
 const TEST_MODE = process.env.TEST_MODE === 'true';
 const CANCEL_HUNT = process.env.CANCEL_HUNT === 'true';
 const MANUAL_CART = process.env.MANUAL_CART === 'true';
+const TARGET_SLOT = process.env.TARGET_SLOT || '';
+const _ts = TARGET_SLOT ? TARGET_SLOT.split('-').map(s => s.trim()) : [];
+const TARGET_DATE = _ts[0] || null;  // 'D' or 'DD' (캘린더 표시 그대로)
+const TARGET_HOUR = _ts[1] ? parseInt(_ts[1], 10) : null;
 
 // 오픈 시각: TEST_MODE/CANCEL_HUNT/MANUAL_CART 면 5초 후 즉시, 아니면 매달 20일 오전 10시
 const _openTime = (TEST_MODE || CANCEL_HUNT || MANUAL_CART)
@@ -49,7 +55,7 @@ const CONFIG = {
     DRY_RUN: process.env.DRY_RUN === 'false' ? false : true, // 기본값 true (안전 장치)
     WEEKLY_TARGET: 2, // 주별 목표 예약 건수
     MONTHLY_CAP: 8, // 월 합산 캡 (사이트 규정)
-    CATEGORY_CAPS: { weekday: 1, weekdayNight: 1, weekend: 1 }, // 주당 카테고리별 사이트 캡
+    CATEGORY_CAPS: { weekday: 1, weekdayNight: 1, weekend: 2 }, // 주당 카테고리별 캡
     // 카테고리별 이용 가능한 시작 시각 (2시간 단위 슬롯)
     // 주의: 공휴일은 categorize()에서 자동으로 weekend로 분류되므로, 공휴일 아닌 평일 낮(weekday)은 절대 잡지 않도록 빈 배열로 둠.
     PREFERRED_HOURS: {
@@ -58,7 +64,7 @@ const CONFIG = {
         weekday: []                          // 공휴일 아닌 평일 낮은 절대 예약 금지
     },
     // 카테고리 우선순위 — 동일 조건일 때 weekend(주말+공휴일) > weekdayNight >>> weekday
-    CATEGORY_BONUS: { weekend: 60, weekdayNight: 50, weekday: -500 },
+    CATEGORY_BONUS: { weekend: 80, weekdayNight: 50, weekday: -500 },
     DISCORD_WEBHOOK: process.env.DISCORD_WEBHOOK || '',
     NAVER_PAY_PIN: process.env.NAVER_PAY_PIN || '',
     NAVER_ID: process.env.NAVER_ID || '',
@@ -81,8 +87,9 @@ async function log(msg) {
     if (!_logFirstEmitted) {
         const dayKr = ['일', '월', '화', '수', '목', '금', '토'][d.getDay()];
         // 회차 첫 줄만 [YY-MM-DD 요일 HH:MM:SS] — 이후 라인은 [HH:MM:SS]
-        // prune-log.js가 today 라인을 제거할 때 두 패턴 모두 매칭함
+        // 앞에 빈 줄 1개 — 이전 회차/날짜와 시각적 구분 (날짜 경계 가독성)
         const ts = `${String(d.getFullYear()).slice(2)}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${dayKr} ${time}`;
+        console.log('');
         console.log(`[${ts}] ${msg}`);
         _logFirstEmitted = true;
     } else {
@@ -114,7 +121,8 @@ async function snap(target, originalPath, opts = {}) {
 }
 
 // 회차 간 누적 예약 건수를 추적하기 위한 영속 상태 (Hunt 모드 핵심).
-// 구조: { _sch_sym: 'YYYY-MM', reserved: [{date, hour, category, weekIdx, dayIdx, paidAt}] }
+// 구조: { _sch_sym: 'YYYY-MM', reserved: [...], capNotifiedAt: ISO date string|null }
+//   capNotifiedAt: 이번 달 캡 충족 알림을 디스코드에 1회 보냈는지 — 30분 스팸 방지용
 // 월(_sch_sym)이 바뀌면 자동으로 초기화 — 새 달 첫 회차는 깨끗한 상태에서 시작.
 const STATE_PATH = nodePath.join(__dirname, 'state.json');
 function loadState() {
@@ -124,11 +132,15 @@ function loadState() {
         if (data._sch_sym !== _sch_sym) {
             // log()를 거쳐 timestamp prefix를 부여 → prune-log이 today 라인으로 인식해 다음 회차에 정리
             log(`[state] 월 변경 감지 (${data._sch_sym} → ${_sch_sym}) — 초기화`);
-            return { _sch_sym, reserved: [] };
+            return { _sch_sym, reserved: [], capNotifiedAt: null };
         }
-        return { _sch_sym, reserved: Array.isArray(data.reserved) ? data.reserved : [] };
+        return {
+            _sch_sym,
+            reserved: Array.isArray(data.reserved) ? data.reserved : [],
+            capNotifiedAt: data.capNotifiedAt || null
+        };
     } catch (e) {
-        return { _sch_sym, reserved: [] };
+        return { _sch_sym, reserved: [], capNotifiedAt: null };
     }
 }
 function saveState(state) {
@@ -900,28 +912,43 @@ async function start() {
         }
 
         if (CANCEL_HUNT) {
-            // Hunt 모드: 접수일이면 monthly 스케줄과 충돌 방지 위해 종료
-            if (todayStr === receptionDate) {
-                log(`[hunt] 오늘은 이번 달 접수일(${receptionDate}) — monthly 스케줄과 충돌 방지 위해 종료`);
-                return;
-            }
-            // 공휴일은 사이트 자체가 슬롯을 안 열므로 Hunt 무의미 → 즉시 종료
-            // (작업 스케줄러는 그대로 돌고 index.js 진입 직후 가지치기)
-            if (thisMonthHolidays.has(todayStr)) {
-                log(`[hunt] 오늘(${todayStr})은 공휴일 — 사이트 슬롯 미개방으로 즉시 종료`);
-                return;
-            }
-            // 주말도 슬롯 미개방
-            const todayDayIdx = _now.getDay();
-            if (todayDayIdx === 0 || todayDayIdx === 6) {
-                log(`[hunt] 오늘(${todayStr})은 ${DAY_NAMES[todayDayIdx]} — 사이트 슬롯 미개방으로 즉시 종료`);
-                return;
+            // TARGET_SLOT 수동 지정 모드는 아래 자동 가드(접수일/공휴일/주말) 모두 우회 — 사용자 명시 의도 우선
+            if (!TARGET_SLOT) {
+                // Hunt 모드: 접수일 당일은 monthly 회차(09:55~~10:20)와 충돌 방지 위해 10:30 이전 회차만 종료.
+                // 10:30 이후엔 monthly 완료된 상태라 Hunt 정상 진입 (다음달 잔여 캡 추격 가능).
+                if (todayStr === receptionDate) {
+                    const h = _now.getHours();
+                    const mi = _now.getMinutes();
+                    if (h < 10 || (h === 10 && mi < 30)) {
+                        log(`[hunt] 오늘은 이번 달 접수일(${receptionDate}), 10:30 이전 — monthly 충돌 방지 위해 종료`);
+                        return;
+                    }
+                    log(`[hunt] 오늘은 접수일(${receptionDate})이지만 10:30 이후 — monthly 완료 가정, Hunt 정상 진입`);
+                }
+                // 공휴일은 사이트 자체가 슬롯을 안 열므로 Hunt 무의미 → 즉시 종료
+                // (작업 스케줄러는 그대로 돌고 index.js 진입 직후 가지치기)
+                if (thisMonthHolidays.has(todayStr)) {
+                    log(`[hunt] 오늘(${todayStr})은 공휴일 — 사이트 슬롯 미개방으로 즉시 종료`);
+                    return;
+                }
+                // 주말도 슬롯 미개방
+                const todayDayIdx = _now.getDay();
+                if (todayDayIdx === 0 || todayDayIdx === 6) {
+                    log(`[hunt] 오늘(${todayStr})은 ${DAY_NAMES[todayDayIdx]} — 사이트 슬롯 미개방으로 즉시 종료`);
+                    return;
+                }
             }
             // state.json 누적 캡 사전 체크 — 브라우저 띄우기 전에 즉시 종료
             const preState = loadState();
             if (preState.reserved.length >= CONFIG.MONTHLY_CAP) {
                 log(`[hunt] state.json 누적 ${preState.reserved.length}건 ≥ MONTHLY_CAP(${CONFIG.MONTHLY_CAP}) — 즉시 종료`);
-                await notifyDiscord(`✅ **이번 달 캡 충족** (${preState.reserved.length}/${CONFIG.MONTHLY_CAP}건) — Hunt 회차 즉시 종료`);
+                // 디스코드 알림은 이번 달 1회만 — 다음 달 _sch_sym 변경 시 자동 reset (30분 스팸 차단)
+                if (!preState.capNotifiedAt) {
+                    await notifyDiscord(`✅ **이번 달 캡 충족** (${preState.reserved.length}/${CONFIG.MONTHLY_CAP}건, ${_sch_sym}) — 다음달 슬롯 오픈(매월 20일)까지 Hunt 알림 중단`);
+                    preState.capNotifiedAt = new Date().toISOString();
+                    saveState(preState);
+                    log(`[hunt] 캡 충족 디스코드 알림 발송 — 이번 달엔 더 이상 알리지 않음`);
+                }
                 return;
             }
             log(`[hunt] 일반 평일 실행 (접수일은 ${receptionDate}, 누적 ${preState.reserved.length}/${CONFIG.MONTHLY_CAP})`);
@@ -1078,15 +1105,20 @@ async function start() {
             huntStatusSent = true;
         }
 
-        // TEST_MODE/MANUAL_CART(수동)는 preferred 필터 완화. CANCEL_HUNT는 사용자 선호 시간만 타겟팅.
-        const candidates = allSlots
-            .filter(s => MANUAL_CART || (TEST_MODE && !CANCEL_HUNT) || (CONFIG.PREFERRED_HOURS[s.category] || []).includes(s.hour))
-            .filter(s => !processedKeys.has(slotKey(s)))
-            .filter(s => (reservedByWeek.get(s.weekIdx) || 0) < CONFIG.WEEKLY_TARGET)
-            .filter(s => {
-                const cap = CONFIG.CATEGORY_CAPS[s.category] ?? Infinity;
-                return (reservedByWeekCategory.get(wcKey(s.weekIdx, s.category)) || 0) < cap;
-            });
+        // TARGET_SLOT가 있으면 해당 슬롯만 타겟 (스코어/PREFERRED/WEEKLY_TARGET/CATEGORY_CAPS 모두 우회).
+        // 그 외엔 기존 흐름 — TEST_MODE/MANUAL_CART(수동)는 preferred 필터 완화, CANCEL_HUNT는 사용자 선호 시간만.
+        const candidates = TARGET_SLOT
+            ? allSlots
+                .filter(s => String(s.date) === TARGET_DATE && s.hour === TARGET_HOUR)
+                .filter(s => !processedKeys.has(slotKey(s)))
+            : allSlots
+                .filter(s => MANUAL_CART || (TEST_MODE && !CANCEL_HUNT) || (CONFIG.PREFERRED_HOURS[s.category] || []).includes(s.hour))
+                .filter(s => !processedKeys.has(slotKey(s)))
+                .filter(s => (reservedByWeek.get(s.weekIdx) || 0) < CONFIG.WEEKLY_TARGET)
+                .filter(s => {
+                    const cap = CONFIG.CATEGORY_CAPS[s.category] ?? Infinity;
+                    return (reservedByWeekCategory.get(wcKey(s.weekIdx, s.category)) || 0) < cap;
+                });
 
         if (candidates.length === 0) {
             emptyRounds++;

@@ -19,6 +19,7 @@ function log(msg) {
     if (!_logFirstEmitted) {
         const dayKr = ['일', '월', '화', '수', '목', '금', '토'][d.getDay()];
         const ts = `${String(d.getFullYear()).slice(2)}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${dayKr} ${time}`;
+        console.log('');
         console.log(`[${ts}] [HUNT] ${msg}`);
         _logFirstEmitted = true;
     } else {
